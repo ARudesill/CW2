@@ -1,0 +1,167 @@
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.integrate import solve_ivp
+from scipy.optimize import brentq, root
+#from scipy.signal import find_peaks
+
+# Hasty et al. (2002), dimensionless model. gamma_x is the free parameter (case 1).
+PARAMS = dict(alpha=11.0, sigma=2.0, gamma_x=0.105, gamma_y=0.036, tau_y=5.0)
+GAMMA_X_VALUES = (0.08, 0.105, 0.14, 0.20)
+START, T_END = [1.0, 2.5], 3000.0
+SAVE_DIR = "figures"          
+
+import os; os.makedirs(SAVE_DIR, exist_ok=True)
+def finish(fig, name):
+    fig.savefig(f"{SAVE_DIR}/{name}.png", dpi=200, bbox_inches="tight"); plt.show()
+
+def activation(x, p):
+    s, a = p["sigma"], p["alpha"]
+    return (1 + x**2 + a*s*x**4) / (1 + x**2 + s*x**4)
+
+def hasty(t, state, p):
+    x, y = state
+    prod = activation(x, p) / (1 + y**4)
+    return np.array([prod - p["gamma_x"]*x, (prod - p["gamma_y"]*y) / p["tau_y"]])
+
+def simulate(init, params, t_end, t_eval, reverse=False, events=None):
+    sgn = -1.0 if reverse else 1.0
+    return solve_ivp(lambda t, z: sgn*hasty(t, z, params), (0, t_end), np.asarray(init, float),
+                     t_eval=t_eval, method="LSODA", rtol=1e-8, atol=1e-10, events=events)
+
+def jacobian(state, p):
+    x, y = state; a, s = p["alpha"], p["sigma"]
+    N = 1 + x**2 + a*s*x**4; D = 1 + x**2 + s*x**4
+    Fx = ((2*x + 4*a*s*x**3)*D - N*(2*x + 4*s*x**3)) / D**2
+    q = 1 + y**4; dpx = Fx/q; dpy = -4*y**3*(N/D)/q**2
+    return np.array([[dpx - p["gamma_x"], dpy], [dpx/p["tau_y"], (dpy - p["gamma_y"])/p["tau_y"]]])
+
+def is_stable(state, p):
+    return np.max(np.linalg.eigvals(jacobian(state, p)).real) < 0
+
+def x_nullcline(x, p):
+    r = activation(x, p)/(p["gamma_x"]*x) - 1.0
+    return np.where(r >= 0, np.abs(r)**0.25, np.nan)
+
+def y_nullcline(x, p):
+    return np.array([brentq(lambda y: p["gamma_y"]*y*(1+y**4) - activation(xv, p), 0, 20)
+                     for xv in np.atleast_1d(x)])
+
+def equilibrium(p, guess):
+    return root(lambda z: hasty(0, z, p), guess, tol=1e-13).x
+
+# ---- Figure 1: time series ----
+times = np.linspace(0, T_END, 12001)
+sims = {g: simulate(START, {**PARAMS, "gamma_x": g}, T_END, times) for g in GAMMA_X_VALUES}
+
+fig, axes = plt.subplots(len(sims), 2, figsize=(10.5, 7.6), sharex=True)
+for row, (g, s) in zip(axes, sims.items()):
+    row[0].plot(s.t, s.y[0], color="#6a4c93", lw=1.3); row[1].plot(s.t, s.y[1], color="#e07a1f", lw=1.3)
+    row[0].set_ylabel("x (CI)"); row[1].set_ylabel("y (Lac)")
+    row[0].set_title(fr"$\gamma_x={g:g}$", loc="left", fontsize=10)
+axes[-1, 0].set_xlabel("time (dimensionless)"); axes[-1, 1].set_xlabel("time (dimensionless)")
+fig.suptitle(r"Time series ($\alpha=11,\ \sigma=2,\ \gamma_y=0.036,\ \tau_y=5$)"); fig.tight_layout()
+finish(fig, "fig1_timeseries")
+
+# ---- Figure 2: phase planes with nullclines ----
+XB, YB = (0, 2.0), (1.8, 3.4)
+XX, YY = np.meshgrid(np.linspace(*XB, 25), np.linspace(*YB, 21))
+xl = np.linspace(1e-3, XB[1], 600)
+fig, axes = plt.subplots(2, 2, figsize=(10.5, 8.2), sharex=True, sharey=True, layout="constrained")
+for ax, g in zip(axes.ravel(), GAMMA_X_VALUES):
+    p = {**PARAMS, "gamma_x": g}
+    d = np.array([[hasty(0, [xv, yv], p) for xv in XX[0]] for yv in YY[:, 0]])
+    dx, dy = d[..., 0]/np.ptp(XB), d[..., 1]/np.ptp(YB); n = np.maximum(np.hypot(dx, dy), 1e-12)
+    ax.quiver(XX, YY, .035*np.ptp(XB)*dx/n, .035*np.ptp(YB)*dy/n, angles="xy", scale_units="xy",
+              scale=1, color="grey", alpha=.4)
+    ax.plot(*sims[g].y, color="#c0392b", lw=1.1, alpha=.8, label="trajectory")
+    ax.plot(xl, x_nullcline(xl, p), color="#6a4c93", lw=2, label=r"$\dot x=0$")
+    ax.plot(xl, y_nullcline(xl, p), color="#e07a1f", lw=2, label=r"$\dot y=0$")
+    eq = equilibrium(p, [1.0, 2.5])
+    ax.plot(*eq, "o", ms=8, mec="#2a9d5c", mew=2, mfc="#2a9d5c" if is_stable(eq, p) else "white")
+    ax.set(title=fr"$\gamma_x={g:g}$", xlim=XB, ylim=YB)
+for ax in axes[-1]: ax.set_xlabel("x (CI)")
+for ax in axes[:, 0]: ax.set_ylabel("y (Lac)")
+axes[0, 0].plot([], [], "o", ms=8, mec="#2a9d5c", mfc="#2a9d5c", mew=2, label="stable equilibrium")
+axes[0, 0].plot([], [], "o", ms=8, mec="#2a9d5c", mfc="white", mew=2, label="unstable equilibrium")
+axes[0, 0].legend(frameon=False, fontsize=8, loc="lower right")
+fig.suptitle("Phase planes"); finish(fig, "fig2_phase_planes")
+
+# ---- Equilibrium branch in gamma_x (natural continuation: no fold, so it works) and Hopf points ----
+def continue_equilibrium_gx(start, values):
+    state, rows = np.asarray(start, float), []
+    for g in values:
+        state = equilibrium({**PARAMS, "gamma_x": g}, state); rows.append((g, *state))
+    return np.array(rows)
+
+eq_branch = continue_equilibrium_gx(equilibrium({**PARAMS, "gamma_x": 0.30}, [0.23, 1.94]),
+                                    np.arange(0.30, 0.0199, -0.0025))[::-1]
+
+def trace_at(g, guess):
+    p = {**PARAMS, "gamma_x": g}; return np.trace(jacobian(equilibrium(p, guess), p))
+
+hopfs = []
+for a, b in zip(eq_branch[:-1], eq_branch[1:]):
+    if trace_at(a[0], a[1:]) * trace_at(b[0], b[1:]) < 0:
+        g = brentq(lambda g: trace_at(g, a[1:]), a[0], b[0], xtol=1e-13)
+        hopfs.append((g, equilibrium({**PARAMS, "gamma_x": g}, a[1:])))
+HOPF_LOW, HOPF_HIGH = hopfs[0][0], hopfs[-1][0]
+print(f"Hopf bifurcations at gamma_x = {HOPF_LOW:.5f} and {HOPF_HIGH:.5f}")
+
+# ---- Stable cycles (sweep up and down, each run starts from the previous end state) ----
+def sweep(gammas, start, t_end=2500.0):
+    t_eval = np.linspace(0, t_end, 5001); late = t_eval >= t_end/2
+    state, rows = np.array(start, float), []
+    for g in gammas:
+        s = simulate(state + [1e-3, 0], {**PARAMS, "gamma_x": g}, t_end, t_eval)
+        state = s.y[:, -1]; x = s.y[0, late]; h = x.size//2
+        a1, a2 = np.ptp(x[:h]), np.ptp(x[h:])
+        settled = abs(a1 - a2) <= 0.05*max(a1, a2, 1e-3)          # reached its attractor?
+        rows.append((g, x.min(), x.max(), np.ptp(x) > 1e-2 and settled))
+    return np.array(rows)
+
+gammas = np.unique(np.concatenate([np.arange(0.03, 0.2501, 0.005), np.arange(0.100, 0.1060, 0.0002)]))
+sweep_up = sweep(gammas, eq_branch[0, 1:])
+sweep_down = sweep(gammas[::-1], START)
+
+# ---- Unstable cycle: integrate the REVERSED flow, stepping gamma_x down from just below the lower Hopf ----
+def unstable_cycle(g0, g_end, step=5e-5, t_end=6000.0):
+    t_eval = np.linspace(0, t_end, 20001); late = t_eval >= 0.6*t_end
+    escaped = lambda t, z: 10 - np.max(np.abs(z)); unphysical = lambda t, z: np.min(z) + 0.1
+    escaped.terminal = unphysical.terminal = True
+    near = eq_branch[np.argmin(abs(eq_branch[:, 0] - g0)), 1:]
+    state = equilibrium({**PARAMS, "gamma_x": g0}, near) + [0.01, 0.0]; rows = []
+    for g in np.arange(g0, g_end, -step):
+        s = simulate(state, {**PARAMS, "gamma_x": g}, t_end, t_eval, reverse=True, events=[escaped, unphysical])
+        if s.t.size < t_eval.size: break                          # cycle lost: fold reached
+        state = s.y[:, -1]; rows.append((g, s.y[0, late].min(), s.y[0, late].max()))
+    return np.array(rows)
+
+unstable = unstable_cycle(HOPF_LOW - 1e-4, 0.100)
+FOLD = unstable[-1, 0]
+print(f"Fold of limit cycles ~ gamma_x = {FOLD:.4f}; bistable window ({FOLD:.4f}, {HOPF_LOW:.4f})")
+
+# ---- Figure 3: bifurcation diagram ----
+def draw(ax, legend=True):
+    cuts = [h[0] for h in hopfs]
+    rows = np.vstack([eq_branch[:, :2]] + [[g, s[0]] for g, s in hopfs]); rows = rows[np.argsort(rows[:, 0])]
+    edges = [-np.inf] + cuts + [np.inf]
+    for k in range(len(edges) - 1):                               # stable / unstable / stable pieces
+        r = rows[(rows[:, 0] >= edges[k]) & (rows[:, 0] <= edges[k+1])]
+        ax.plot(r[:, 0], r[:, 1], "-" if k % 2 == 0 else "--", color="C0", lw=2,
+                label=(("stable equilibrium" if k == 0 else "unstable equilibrium") if k < 2 else None))
+    for rows_, face, lab in ((sweep_up, "C1", "stable cycle (sweep up)"), (sweep_down, "none", "stable cycle (sweep down)")):
+        m = rows_[:, 3] > 0.5
+        ax.plot(rows_[m, 0], rows_[m, 2], "o", color="C1", mfc=face, ms=4.5, label=lab)
+        ax.plot(rows_[m, 0], rows_[m, 1], "o", color="C1", mfc=face, ms=4.5)
+    ax.plot(unstable[:, 0], unstable[:, 2], "x", color="#c0392b", ms=4.5, label="unstable cycle")
+    ax.plot(unstable[:, 0], unstable[:, 1], "x", color="#c0392b", ms=4.5)
+    ax.plot([h[0] for h in hopfs], [h[1][0] for h in hopfs], "s", color="k", ms=7, zorder=5, label="Hopf bifurcation")
+    ax.set_xlabel(r"CI degradation rate $\gamma_x$"); ax.set_ylabel("x (CI)")
+    if legend: ax.legend(fontsize=7.5, loc="upper right", frameon=False)
+
+fig, (a1, a2) = plt.subplots(1, 2, figsize=(11.5, 4.6), layout="constrained")
+draw(a1); a1.set(xlim=(0.03, 0.25), ylim=(0, 3.0), title=r"Bifurcation diagram in $\gamma_x$")
+draw(a2, legend=False); a2.set(xlim=(0.098, 0.108), ylim=(0.2, 1.9), title="Zoom: subcritical Hopf and hysteresis")
+a2.axvspan(FOLD, HOPF_LOW, color="grey", alpha=.15); a2.text((FOLD + HOPF_LOW)/2, 1.82, "bistable", ha="center", va="top", fontsize=8)
+finish(fig, "fig3_bifurcation_gamma_x")
